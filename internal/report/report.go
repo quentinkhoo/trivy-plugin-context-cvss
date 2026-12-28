@@ -3,6 +3,7 @@ package report
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"trivy-plugin-context-cvss/internal/cvss"
 	"trivy-plugin-context-cvss/internal/epss"
@@ -75,21 +76,53 @@ func setContextualMetrics(vuln map[string]any, metrics contextualMetrics) {
 	}
 }
 
-// CollectCVEsWithoutCVSS returns CVE IDs that have no CVSS source in the report.
-func CollectCVEsWithoutCVSS(results []any) []string {
-	return collectCVEIDs(results, func(vuln map[string]any) bool {
-		return chooseCVSSSource(vuln) == ""
+// Lookups holds the data fetched from outside the report.
+type Lookups struct {
+	NVDVectors map[string]string    // CVE ID -> CVSS v3 vector from NVD
+	OSVVectors map[string]string    // non-CVE ID (GHSA, GO, ...) -> CVSS v3 vector from OSV
+	CVEAliases map[string]string    // non-CVE ID -> the CVE it is an alias of, from OSV
+	EPSS       map[string]epss.Data // CVE ID -> EPSS data
+}
+
+// cveFor returns the CVE to look up for a vulnerability ID: the ID itself, or its CVE alias.
+func (l Lookups) cveFor(vulnID string) string {
+	if strings.HasPrefix(vulnID, "CVE-") {
+		return vulnID
+	}
+	return l.CVEAliases[vulnID]
+}
+
+// CollectNonCVEIDs returns the deduplicated non-CVE IDs (GHSA, GO, ...) in results.
+func CollectNonCVEIDs(results []any) []string {
+	return collectIDs(results, func(_ map[string]any, vulnID string) string {
+		if strings.HasPrefix(vulnID, "CVE-") {
+			return ""
+		}
+		return vulnID
 	})
 }
 
-// CollectAllCVEIDs returns deduplicated CVE IDs from all vulnerabilities in results.
-func CollectAllCVEIDs(results []any) []string {
-	return collectCVEIDs(results, func(_ map[string]any) bool { return true })
+// CollectCVEsWithoutCVSS returns the CVEs to ask NVD about: for vulnerabilities with no
+// CVSS in the report or from OSV, their own CVE ID or CVE alias. NVD only knows CVE IDs.
+func CollectCVEsWithoutCVSS(results []any, l Lookups) []string {
+	return collectIDs(results, func(vuln map[string]any, vulnID string) string {
+		if chooseCVSSSource(vuln) != "" || l.OSVVectors[vulnID] != "" {
+			return ""
+		}
+		return l.cveFor(vulnID)
+	})
 }
 
-// collectCVEIDs iterates all vulnerabilities across results and returns deduplicated
-// CVE IDs for which include returns true.
-func collectCVEIDs(results []any, include func(map[string]any) bool) []string {
+// CollectAllCVEIDs returns the CVE (own ID or CVE alias) of every vulnerability, for EPSS.
+func CollectAllCVEIDs(results []any, l Lookups) []string {
+	return collectIDs(results, func(_ map[string]any, vulnID string) string {
+		return l.cveFor(vulnID)
+	})
+}
+
+// collectIDs iterates all vulnerabilities across results and returns the deduplicated,
+// non-empty IDs that idFor returns.
+func collectIDs(results []any, idFor func(vuln map[string]any, vulnID string) string) []string {
 	var out []string
 	seen := make(map[string]struct{})
 	for _, r := range results {
@@ -100,10 +133,11 @@ func collectCVEIDs(results []any, include func(map[string]any) bool) []string {
 		vulns, _ := resultMap["Vulnerabilities"].([]any)
 		for _, v := range vulns {
 			vuln, _ := v.(map[string]any)
-			if vuln == nil || !include(vuln) {
+			if vuln == nil {
 				continue
 			}
-			id, _ := vuln["VulnerabilityID"].(string)
+			vulnID, _ := vuln["VulnerabilityID"].(string)
+			id := idFor(vuln, vulnID)
 			if _, alreadySeen := seen[id]; id != "" && !alreadySeen {
 				seen[id] = struct{}{}
 				out = append(out, id)
@@ -114,11 +148,11 @@ func collectCVEIDs(results []any, include func(map[string]any) bool) []string {
 }
 
 // ProcessVuln resolves the CVSS vector, applies contextual metrics, and writes result to vuln.Custom.ContextualMetrics.
-func ProcessVuln(vuln map[string]any, nvdVectors map[string]string, epssData map[string]epss.Data, ro flags.RunOptions) {
+func ProcessVuln(vuln map[string]any, l Lookups, ro flags.RunOptions) {
 	vulnID, _ := vuln["VulnerabilityID"].(string)
 	severity, _ := vuln["Severity"].(string)
 
-	vectorStr := resolveVector(vuln, vulnID, nvdVectors, ro.FetchMissingCVSS)
+	vectorStr := resolveVector(vuln, vulnID, l, ro.FetchMissingCVSS)
 	if vectorStr == "" {
 		if ro.ForceCtxRating {
 			setContextualMetrics(vuln, contextualMetrics{
@@ -129,7 +163,7 @@ func ProcessVuln(vuln map[string]any, nvdVectors map[string]string, epssData map
 		return
 	}
 
-	epssEntry, hasEPSS := epssData[vulnID]
+	epssEntry, hasEPSS := l.EPSS[l.cveFor(vulnID)]
 	opts := ro.Opts
 	opts.E = resolveExploitMaturity(ro.Opts.E, ro.UseEPSS, epssEntry, hasEPSS)
 
@@ -161,16 +195,19 @@ func ProcessVuln(vuln map[string]any, nvdVectors map[string]string, epssData map
 	setContextualMetrics(vuln, metrics)
 }
 
-// resolveVector returns the CVSS vector for the vulnerability, falling back to
-// the NVD-fetched vector if the report has none and fetchMissingCVSS is enabled.
-func resolveVector(vuln map[string]any, vulnID string, nvdVectors map[string]string, fetchMissingCVSS bool) string {
+// resolveVector returns the CVSS vector for the vulnerability. If the report has none and
+// fetchMissingCVSS is enabled, it falls back to OSV (non-CVE IDs), then NVD (CVE ID or CVE alias).
+func resolveVector(vuln map[string]any, vulnID string, l Lookups, fetchMissingCVSS bool) string {
 	if v := getCVSSVectorFromVuln(vuln); v != "" {
 		return v
 	}
-	if fetchMissingCVSS {
-		return nvdVectors[vulnID]
+	if !fetchMissingCVSS {
+		return ""
 	}
-	return ""
+	if v := l.OSVVectors[vulnID]; v != "" {
+		return v
+	}
+	return l.NVDVectors[l.cveFor(vulnID)]
 }
 
 // resolveExploitMaturity returns the exploit maturity value to use. If EPSS is

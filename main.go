@@ -5,13 +5,18 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"trivy-plugin-context-cvss/internal/epss"
 	"trivy-plugin-context-cvss/internal/flags"
 	"trivy-plugin-context-cvss/internal/nvd"
+	"trivy-plugin-context-cvss/internal/osv"
 	"trivy-plugin-context-cvss/internal/report"
 )
+
+// OSV has no published rate limit, but there's no need to hammer it.
+const osvConcurrency = 5
 
 func main() {
 	if err := run(); err != nil {
@@ -44,13 +49,16 @@ func processReport(reportData map[string]any, ro flags.RunOptions) {
 	if results == nil {
 		return
 	}
-	nvdVectors := map[string]string{}
-	if ro.FetchMissingCVSS {
-		nvdVectors = fetchNVDVectors(report.CollectCVEsWithoutCVSS(results), ro.NvdAPIKey)
+	// OSV goes first: its CVE aliases decide what we ask NVD and EPSS about
+	var lookups report.Lookups
+	if ro.FetchMissingCVSS || ro.UseEPSS {
+		lookups.OSVVectors, lookups.CVEAliases = fetchOSVRecords(report.CollectNonCVEIDs(results))
 	}
-	epssData := map[string]epss.Data{}
+	if ro.FetchMissingCVSS {
+		lookups.NVDVectors = fetchNVDVectors(report.CollectCVEsWithoutCVSS(results, lookups), ro.NvdAPIKey)
+	}
 	if ro.UseEPSS {
-		epssData = fetchEPSSData(report.CollectAllCVEIDs(results))
+		lookups.EPSS = fetchEPSSData(report.CollectAllCVEIDs(results, lookups))
 	}
 	for _, r := range results {
 		resultMap, _ := r.(map[string]any)
@@ -61,10 +69,39 @@ func processReport(reportData map[string]any, ro flags.RunOptions) {
 		for _, v := range vulns {
 			vuln, _ := v.(map[string]any)
 			if vuln != nil {
-				report.ProcessVuln(vuln, nvdVectors, epssData, ro)
+				report.ProcessVuln(vuln, lookups, ro)
 			}
 		}
 	}
+}
+
+func fetchOSVRecords(ids []string) (vectors, cveAliases map[string]string) {
+	vectors, cveAliases = make(map[string]string), make(map[string]string)
+	client := osv.NewClient()
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, osvConcurrency)
+	for _, id := range ids {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			rec, err := client.Fetch(id)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "OSV fetch %s: %v\n", id, err)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if rec.V3Vector != "" {
+				vectors[id] = rec.V3Vector
+			}
+			if rec.CVEAlias != "" {
+				cveAliases[id] = rec.CVEAlias
+			}
+		})
+	}
+	wg.Wait()
+	return vectors, cveAliases
 }
 
 func fetchNVDVectors(cveIDs []string, apiKey string) map[string]string {

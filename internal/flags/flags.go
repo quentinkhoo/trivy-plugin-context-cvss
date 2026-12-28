@@ -33,8 +33,8 @@ func Parse() RunOptions {
 	modAvail := flag.String("ma", "", "Modified Availability (X, L, H)")
 	smartApply := flag.Bool("smart", false, "Smartly apply environmental metrics only if the environmental score would be lowered, does not affect CR/IR/AR.")
 	forceCtxRating := flag.Bool("force-ctx-rating", false, "Force a contextual rating based on what Trivy gave even if CVSS doesn't exist from Trivy")
-	useEPSS := flag.Bool("epss", false, "Fetch EPSS per CVE and set Exploit Code Maturity (E) from EPSS score bands")
-	fetchMissingCVSS := flag.Bool("fetch-missing-cvss", false, "For CVEs with no CVSS source, fetch CVSS from NVD")
+	useEPSS := flag.Bool("epss", false, "Fetch EPSS per CVE (for non-CVE IDs such as GHSA, via their CVE alias from OSV) and set Exploit Code Maturity (E) from EPSS score bands")
+	fetchMissingCVSS := flag.Bool("fetch-missing-cvss", false, "For vulnerabilities with no CVSS in the report, fetch it from OSV (non-CVE IDs such as GHSA) or NVD (CVE IDs)")
 	flag.Parse()
 	return RunOptions{
 		Opts: cvss.MetricsOptions{

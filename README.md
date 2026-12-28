@@ -68,6 +68,7 @@ The plugin injects a new ContextualMetrics object into the Custom field of the J
 
 ### With EPSS (`--epss`)
 When `--epss` is passed, the plugin fetches EPSS scores from the FIRST API and includes them in the output. The EPSS score is also used to derive the Exploit Code Maturity (`E`) temporal metric automatically.
+EPSS only covers CVE IDs, so for other IDs (e.g. GHSA) the plugin looks up the advisory's CVE alias on [OSV](https://osv.dev) and uses that CVE's EPSS score. Without a score, `E` stays `X`, which CVSS rates the same as `H`.
 ```json
 {
   ...
